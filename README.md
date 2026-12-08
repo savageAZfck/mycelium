@@ -16,7 +16,9 @@ Full plan: [MEGAPLAN.md](MEGAPLAN.md).
 |---|---|---|
 | 0 — offline verifier | done | `keygen`, `root`, `sign`, `verify` |
 | 1 — forage + digest | done | `forage`, `digest` |
-| 2+ — grow, trial, graft, share | planned | — |
+| 2a — reference trainer | done | `grow`, `score` |
+| 2b — `gpu fn` port | planned | — |
+| 3+ — trial, graft, share | planned | — |
 
 Nothing here trains a model yet. The verifier and the data path come
 first because a growth layer that cannot be checked, or that cannot
@@ -56,6 +58,24 @@ held-out split by hash, and writes a manifest with `content_root`.
 
 The same ledger and seed always produce the same `content_root`.
 
+### Grow and score an adapter
+
+```sh
+./target/release/mycelium grow dataset/ --out adapter/ \
+  --dim 256 --rank 32 --epochs 20 --batch 32 --seed 7
+./target/release/mycelium score adapter/ \
+  --prompt "how do I reset my password?" \
+  --response "open settings, then security"
+```
+
+`grow` trains a low-rank retrieval head over hashed token features with
+an InfoNCE objective, then writes `weights.bin`, `meta.json`, and a
+manifest with `weights_root`, `dataset_root`, held-out top-1, and a
+parity check. Same data + seed + hyperparameters → same root.
+
+This is the Phase 2a reference kernel. Phase 2b ports the identical math
+to a `coyote-apple` `gpu fn`; the artifact format stays the same.
+
 ## What the proofs cover
 
 **Phase 0 proves:** the certificate's canonical bytes match its Ed25519
@@ -67,18 +87,22 @@ byte, an extra file, a missing shard, or a swapped key fails.
 train and held-out never share an example; a changed ledger changes the
 root.
 
-**Neither proves:** that an adapter is good, safe, or generalizes; that
-the base model is safe; that the data was representative. Later phases
-add those claims, and every certificate must state what it does not
-prove.
+**Phase 2a proves:** training is deterministic and content-addressed;
+the head learns a real signal on held-out data and stays near chance
+when there is no signal; batched and single-example scoring agree.
+
+**None of these prove:** that an adapter is good, safe, or generalizes
+beyond its split; that the base model is safe; that the data was
+representative. Later phases add those claims, and every certificate
+must state what it does not prove.
 
 ## Layout
 
 ```
-spec/        JSON schemas: adapter, trial, graft, ledger, pairs, dataset
-src/         verifier, canonical JSON, directory root, forage, digest
+spec/        JSON schemas: adapter, trial, graft, ledger, pairs, dataset, grow
+src/         verifier, canonical JSON, roots, forage, digest, grow, score
 docs/        threat model
-tests/       end-to-end verifier and data-path tests
+tests/       verifier, data path, and trainer tests
 receipts/    per-phase evidence
 ```
 

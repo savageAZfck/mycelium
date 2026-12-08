@@ -1,0 +1,61 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://mycelium.local/spec/grow.schema.json",
+  "title": "Mycelium Grown Adapter Manifest",
+  "description": "Phase 2a artifact: a deterministic retrieval head over hashed features. Unsigned; signing lands in Phase 4.",
+  "type": "object",
+  "required": [
+    "version",
+    "kind",
+    "model",
+    "dim",
+    "rank",
+    "seed",
+    "epochs",
+    "batch",
+    "lr",
+    "train",
+    "heldout",
+    "metrics",
+    "deterministic",
+    "parity",
+    "parity_max_delta",
+    "weights_root",
+    "dataset_root"
+  ],
+  "properties": {
+    "version": { "type": "string", "minLength": 1 },
+    "kind": { "const": "adapter" },
+    "model": { "const": "retrieval-head" },
+    "dim": { "type": "integer", "minimum": 1 },
+    "rank": { "type": "integer", "minimum": 1 },
+    "seed": { "type": "integer", "minimum": 0 },
+    "epochs": { "type": "integer", "minimum": 0 },
+    "batch": { "type": "integer", "minimum": 2 },
+    "lr": { "type": "number", "exclusiveMinimum": 0 },
+    "train": { "type": "integer", "minimum": 2 },
+    "heldout": { "type": "integer", "minimum": 0 },
+    "metrics": {
+      "type": "object",
+      "required": ["train_top1", "heldout_top1", "heldout_baseline"],
+      "additionalProperties": false,
+      "properties": {
+        "train_top1": { "type": "number", "minimum": 0, "maximum": 1 },
+        "heldout_top1": { "type": "number", "minimum": 0, "maximum": 1 },
+        "heldout_baseline": { "type": "number", "minimum": 0, "maximum": 1 }
+      }
+    },
+    "deterministic": { "type": "boolean" },
+    "parity": { "type": "number", "minimum": 0, "maximum": 1 },
+    "parity_max_delta": { "type": "number", "minimum": 0 },
+    "weights_root": {
+      "type": "string",
+      "pattern": "^sha256:[0-9a-f]{64}$"
+    },
+    "dataset_root": {
+      "type": "string",
+      "pattern": "^sha256:[0-9a-f]{64}$"
+    }
+  },
+  "additionalProperties": false
+}

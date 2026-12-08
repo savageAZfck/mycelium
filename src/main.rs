@@ -41,6 +41,8 @@ fn main() -> ExitCode {
         "verify" => cmd_verify(rest),
         "forage" => cmd_forage(rest),
         "digest" => cmd_digest(rest),
+        "grow" => cmd_grow(rest),
+        "score" => cmd_score(rest),
         "help" | "--help" | "-h" => {
             usage();
             Ok(())
@@ -66,7 +68,9 @@ fn usage() {
            mycelium sign <cert.json> --key key.json\n\
            mycelium verify <cert.json> [--artifact <dir>] [--pubkey <hex>]\n\
            mycelium forage <ledger.jsonl> --out <dir>\n\
-           mycelium digest <experience-dir> --out <dir> [--seed N] [--heldout-percent P]\n"
+           mycelium digest <experience-dir> --out <dir> [--seed N] [--heldout-percent P]\n\
+           mycelium grow <dataset-dir> --out <dir> [--dim N] [--rank N] [--epochs N] [--batch N] [--lr X] [--seed N]\n\
+           mycelium score <adapter-dir> --prompt <text> --response <text>\n"
     );
 }
 
@@ -638,4 +642,425 @@ fn hash_files(dir: &Path, rels: &[&str]) -> Result<String, String> {
         hasher.update(&bytes);
     }
     Ok(format!("{ROOT_PREFIX}{}", hex::encode(hasher.finalize())))
+}
+
+// ================================================================ Phase 2
+// grow: train a deterministic retrieval head over hashed features.
+// score: apply a grown adapter.
+//
+// This is the Phase 2a reference kernel: f32, fixed iteration order,
+// signed feature hashing, and an InfoNCE objective over in-batch
+// negatives. Phase 2b ports the same math to a coyote-apple `gpu fn`
+// once the data-feed interface is fixed. The artifact format does not
+// change across that port.
+
+const DEFAULT_DIM: usize = 256;
+const DEFAULT_RANK: usize = 32;
+
+fn parse_usize(args: &[String], name: &str, default: usize) -> Result<usize, String> {
+    match flag(args, name) {
+        Some(s) => s.parse().map_err(|e| format!("grow: bad {name}: {e}")),
+        None => Ok(default),
+    }
+}
+
+fn parse_u64(args: &[String], name: &str, default: u64) -> Result<u64, String> {
+    match flag(args, name) {
+        Some(s) => s.parse().map_err(|e| format!("grow: bad {name}: {e}")),
+        None => Ok(default),
+    }
+}
+
+fn cmd_grow(args: &[String]) -> Result<(), String> {
+    let input = positional(args).ok_or("grow: <dataset-dir> is required")?;
+    let out = flag(args, "--out").ok_or("grow: --out <dir> is required")?;
+    let dim = parse_usize(args, "--dim", DEFAULT_DIM)?;
+    let rank = parse_usize(args, "--rank", DEFAULT_RANK)?;
+    let epochs = parse_usize(args, "--epochs", 20)?;
+    let batch = parse_usize(args, "--batch", 32)?;
+    let seed = parse_u64(args, "--seed", 7)?;
+    let lr: f32 = match flag(args, "--lr") {
+        Some(s) => s.parse().map_err(|e| format!("grow: bad --lr: {e}"))?,
+        None => 0.05,
+    };
+    if dim == 0 || rank == 0 {
+        return Err("grow: --dim and --rank must be > 0".to_string());
+    }
+    if batch < 2 {
+        return Err("grow: --batch must be >= 2 (in-batch negatives)".to_string());
+    }
+
+    let in_dir = Path::new(input);
+    let train = read_pairs(&in_dir.join("train.jsonl"))?;
+    let heldout = read_pairs(&in_dir.join("heldout.jsonl"))?;
+    if train.len() < 2 {
+        return Err("grow: need at least 2 training pairs".to_string());
+    }
+
+    let tp: Vec<Vec<f32>> = train.iter().map(|p| featurize(&p.prompt, dim)).collect();
+    let tr: Vec<Vec<f32>> = train.iter().map(|p| featurize(&p.response, dim)).collect();
+    let hp: Vec<Vec<f32>> = heldout.iter().map(|p| featurize(&p.prompt, dim)).collect();
+    let hr: Vec<Vec<f32>> = heldout.iter().map(|p| featurize(&p.response, dim)).collect();
+
+    let mut rng = Rng::new(seed);
+    let mut e = vec![0f32; dim * rank];
+    for x in e.iter_mut() {
+        *x = (rng.unit() * 2.0 - 1.0) * 0.1;
+    }
+    let mut m = vec![0f32; e.len()];
+    let mut v = vec![0f32; e.len()];
+    let mut t: u32 = 0;
+    let scale = 1.0 / (rank as f32).sqrt();
+    let mut order: Vec<usize> = (0..train.len()).collect();
+
+    for _ in 0..epochs {
+        rng.shuffle(&mut order);
+        for chunk in order.chunks(batch) {
+            let b = chunk.len();
+            if b < 2 {
+                continue;
+            }
+            let mut a = vec![vec![0f32; rank]; b];
+            let mut bb = vec![vec![0f32; rank]; b];
+            for (i, &idx) in chunk.iter().enumerate() {
+                project(&tp[idx], &e, dim, rank, &mut a[i]);
+                project(&tr[idx], &e, dim, rank, &mut bb[i]);
+            }
+
+            // Logits, then row-wise softmax over in-batch responses.
+            let mut probs = vec![vec![0f32; b]; b];
+            for i in 0..b {
+                let mut max = f32::NEG_INFINITY;
+                for j in 0..b {
+                    let mut s = 0f32;
+                    for k in 0..rank {
+                        s += a[i][k] * bb[j][k];
+                    }
+                    let z = s * scale;
+                    probs[i][j] = z;
+                    if z > max {
+                        max = z;
+                    }
+                }
+                let mut sum = 0f32;
+                for j in 0..b {
+                    probs[i][j] = (probs[i][j] - max).exp();
+                    sum += probs[i][j];
+                }
+                for j in 0..b {
+                    probs[i][j] /= sum;
+                }
+            }
+
+            let mut da = vec![vec![0f32; rank]; b];
+            let mut db = vec![vec![0f32; rank]; b];
+            for i in 0..b {
+                for j in 0..b {
+                    let d = (probs[i][j] - if i == j { 1.0 } else { 0.0 }) * scale;
+                    if d == 0.0 {
+                        continue;
+                    }
+                    for k in 0..rank {
+                        da[i][k] += d * bb[j][k];
+                        db[j][k] += d * a[i][k];
+                    }
+                }
+            }
+
+            let mut grad = vec![0f32; e.len()];
+            for (i, &idx) in chunk.iter().enumerate() {
+                let vp = &tp[idx];
+                let vr = &tr[idx];
+                for d in 0..dim {
+                    let (xd, yd) = (vp[d], vr[d]);
+                    if xd == 0.0 && yd == 0.0 {
+                        continue;
+                    }
+                    for k in 0..rank {
+                        grad[d * rank + k] += xd * da[i][k] + yd * db[i][k];
+                    }
+                }
+            }
+
+            t += 1;
+            adam_step(&mut e, &grad, &mut m, &mut v, t, lr);
+        }
+    }
+
+    let train_top1 = top1(&tp, &tr, &e, dim, rank);
+    let heldout_top1 = top1(&hp, &hr, &e, dim, rank);
+    let baseline = if heldout.is_empty() {
+        0.0
+    } else {
+        1.0 / heldout.len() as f64
+    };
+    let max_delta = parity_delta(&hp, &hr, &e, dim, rank);
+    let parity = (1.0 - max_delta as f64).clamp(0.0, 1.0);
+
+    let out_dir = Path::new(out);
+    fs::create_dir_all(out_dir).map_err(|e| format!("mkdir {out}: {e}"))?;
+
+    let mut wbuf = Vec::with_capacity(e.len() * 4);
+    for x in &e {
+        wbuf.extend_from_slice(&x.to_le_bytes());
+    }
+    fs::write(out_dir.join("weights.bin"), &wbuf)
+        .map_err(|e| format!("write weights.bin: {e}"))?;
+
+    let meta = serde_json::json!({
+        "version": FORMAT_VERSION,
+        "model": "retrieval-head",
+        "dim": dim,
+        "rank": rank,
+        "feature_hash": "fnv1a-signed",
+        "normalize": "l2",
+        "objective": "infonce-in-batch",
+    });
+    fs::write(
+        out_dir.join("meta.json"),
+        serde_json::to_string_pretty(&meta).unwrap(),
+    )
+    .map_err(|e| format!("write meta.json: {e}"))?;
+
+    let weights_root = hash_files(out_dir, &["weights.bin", "meta.json"])?;
+    let dataset_root = hash_files(in_dir, &["train.jsonl", "heldout.jsonl"])?;
+    let manifest = serde_json::json!({
+        "version": FORMAT_VERSION,
+        "kind": "adapter",
+        "model": "retrieval-head",
+        "dim": dim,
+        "rank": rank,
+        "seed": seed,
+        "epochs": epochs,
+        "batch": batch,
+        "lr": lr,
+        "train": train.len(),
+        "heldout": heldout.len(),
+        "metrics": {
+            "train_top1": train_top1,
+            "heldout_top1": heldout_top1,
+            "heldout_baseline": baseline,
+        },
+        "deterministic": true,
+        "parity": parity,
+        "parity_max_delta": max_delta,
+        "weights_root": weights_root,
+        "dataset_root": dataset_root,
+    });
+    fs::write(
+        out_dir.join("manifest.json"),
+        serde_json::to_string_pretty(&manifest).unwrap(),
+    )
+    .map_err(|e| format!("write manifest.json: {e}"))?;
+
+    println!("train top1:   {train_top1:.4}");
+    println!("heldout top1: {heldout_top1:.4} (chance {baseline:.4})");
+    println!("parity:       {parity:.6} (max delta {max_delta:.3e})");
+    println!("weights:      {weights_root}");
+    Ok(())
+}
+
+fn cmd_score(args: &[String]) -> Result<(), String> {
+    let dir = positional(args).ok_or("score: <adapter-dir> is required")?;
+    let prompt = flag(args, "--prompt").ok_or("score: --prompt <text> is required")?;
+    let response = flag(args, "--response").ok_or("score: --response <text> is required")?;
+    let dir = Path::new(dir);
+
+    let meta = load_json(&dir.join("meta.json"))?;
+    let dim = meta
+        .get("dim")
+        .and_then(Value::as_u64)
+        .ok_or("score: meta.json has no dim")? as usize;
+    let rank = meta
+        .get("rank")
+        .and_then(Value::as_u64)
+        .ok_or("score: meta.json has no rank")? as usize;
+
+    let bytes = fs::read(dir.join("weights.bin"))
+        .map_err(|e| format!("read weights.bin: {e}"))?;
+    if bytes.len() != dim * rank * 4 {
+        return Err(format!(
+            "score: weights.bin is {} bytes, expected {}",
+            bytes.len(),
+            dim * rank * 4
+        ));
+    }
+    let e: Vec<f32> = bytes
+        .chunks_exact(4)
+        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect();
+
+    let vp = featurize(prompt, dim);
+    let vr = featurize(response, dim);
+    let mut a = vec![0f32; rank];
+    let mut b = vec![0f32; rank];
+    project(&vp, &e, dim, rank, &mut a);
+    project(&vr, &e, dim, rank, &mut b);
+    let mut s = 0f32;
+    for k in 0..rank {
+        s += a[k] * b[k];
+    }
+    println!("{:.6}", s / (rank as f32).sqrt());
+    Ok(())
+}
+
+fn read_pairs(path: &Path) -> Result<Vec<Pair>, String> {
+    let text = fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+    let mut out = Vec::new();
+    for (n, line) in text.lines().enumerate() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        out.push(
+            serde_json::from_str::<Pair>(line)
+                .map_err(|e| format!("parse {}:{}: {e}", path.display(), n + 1))?,
+        );
+    }
+    Ok(out)
+}
+
+/// Signed feature hashing, then L2 normalization.
+///
+/// Deterministic for a given (text, dim): tokens are split on
+/// non-alphanumerics, lowercased, hashed with FNV-1a, and added with a
+/// sign taken from the hash's top bit. No tokenizer file, no vocabulary.
+fn featurize(text: &str, dim: usize) -> Vec<f32> {
+    let mut v = vec![0f32; dim];
+    for tok in text
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|t| !t.is_empty())
+    {
+        let h = fnv1a(tok.to_lowercase().as_bytes());
+        let idx = (h as usize) % dim;
+        let sign = if (h >> 63) & 1 == 0 { 1.0 } else { -1.0 };
+        v[idx] += sign;
+    }
+    let norm = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+    if norm > 0.0 {
+        for x in &mut v {
+            *x /= norm;
+        }
+    }
+    v
+}
+
+fn fnv1a(bytes: &[u8]) -> u64 {
+    let mut h = 0xcbf29ce484222325u64;
+    for &b in bytes {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
+fn project(v: &[f32], e: &[f32], dim: usize, rank: usize, out: &mut [f32]) {
+    for k in 0..rank {
+        let mut s = 0f32;
+        for d in 0..dim {
+            s += v[d] * e[d * rank + k];
+        }
+        out[k] = s;
+    }
+}
+
+fn project_vec(v: &[f32], e: &[f32], dim: usize, rank: usize) -> Vec<f32> {
+    let mut out = vec![0f32; rank];
+    project(v, e, dim, rank, &mut out);
+    out
+}
+
+fn top1(p: &[Vec<f32>], r: &[Vec<f32>], e: &[f32], dim: usize, rank: usize) -> f64 {
+    if p.is_empty() || p.len() != r.len() {
+        return 0.0;
+    }
+    let ap: Vec<Vec<f32>> = p.iter().map(|x| project_vec(x, e, dim, rank)).collect();
+    let ar: Vec<Vec<f32>> = r.iter().map(|x| project_vec(x, e, dim, rank)).collect();
+    let mut correct = 0usize;
+    for i in 0..p.len() {
+        let mut best = 0usize;
+        let mut best_score = f32::NEG_INFINITY;
+        for j in 0..r.len() {
+            let mut s = 0f32;
+            for k in 0..rank {
+                s += ap[i][k] * ar[j][k];
+            }
+            if s > best_score {
+                best_score = s;
+                best = j;
+            }
+        }
+        if best == i {
+            correct += 1;
+        }
+    }
+    correct as f64 / p.len() as f64
+}
+
+/// Largest absolute difference between batched and one-at-a-time scoring.
+fn parity_delta(p: &[Vec<f32>], r: &[Vec<f32>], e: &[f32], dim: usize, rank: usize) -> f32 {
+    if p.is_empty() || p.len() != r.len() {
+        return 0.0;
+    }
+    let ap: Vec<Vec<f32>> = p.iter().map(|x| project_vec(x, e, dim, rank)).collect();
+    let ar: Vec<Vec<f32>> = r.iter().map(|x| project_vec(x, e, dim, rank)).collect();
+    let mut max = 0f32;
+    for i in 0..p.len() {
+        for j in 0..r.len() {
+            let mut batched = 0f32;
+            for k in 0..rank {
+                batched += ap[i][k] * ar[j][k];
+            }
+            let one_p = project_vec(&p[i], e, dim, rank);
+            let one_r = project_vec(&r[j], e, dim, rank);
+            let mut single = 0f32;
+            for k in 0..rank {
+                single += one_p[k] * one_r[k];
+            }
+            let d = (batched - single).abs();
+            if d > max {
+                max = d;
+            }
+        }
+    }
+    max
+}
+
+fn adam_step(param: &mut [f32], grad: &[f32], m: &mut [f32], v: &mut [f32], t: u32, lr: f32) {
+    let (b1, b2, eps) = (0.9f32, 0.999f32, 1e-8f32);
+    let bc1 = 1.0 - b1.powi(t as i32);
+    let bc2 = 1.0 - b2.powi(t as i32);
+    for i in 0..param.len() {
+        m[i] = b1 * m[i] + (1.0 - b1) * grad[i];
+        v[i] = b2 * v[i] + (1.0 - b2) * grad[i] * grad[i];
+        let mh = m[i] / bc1;
+        let vh = v[i] / bc2;
+        param[i] -= lr * mh / (vh.sqrt() + eps);
+    }
+}
+
+/// splitmix64: deterministic, seedable, no dependencies.
+struct Rng(u64);
+
+impl Rng {
+    fn new(seed: u64) -> Self {
+        Rng(seed ^ 0x9e37_79b9_7f4a_7c15)
+    }
+    fn next_u64(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    }
+    /// Uniform in [0, 1).
+    fn unit(&mut self) -> f32 {
+        ((self.next_u64() >> 40) as f32) / (1u64 << 24) as f32
+    }
+    fn shuffle<T>(&mut self, xs: &mut [T]) {
+        for i in (1..xs.len()).rev() {
+            let j = (self.next_u64() as usize) % (i + 1);
+            xs.swap(i, j);
+        }
+    }
 }
