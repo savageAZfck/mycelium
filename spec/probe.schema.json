@@ -1,0 +1,38 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://mycelium.local/spec/probe.schema.json",
+  "title": "Mycelium Parity Probe",
+  "description": "Written by `export`; read by `parity`. The true match sits at index 0, a decoy at index 1, and deterministic fillers after that.",
+  "type": "object",
+  "required": [
+    "version",
+    "kind",
+    "dim",
+    "rank",
+    "candidates",
+    "prompt",
+    "match",
+    "other",
+    "match_index",
+    "expected_argmax",
+    "reference_scores"
+  ],
+  "properties": {
+    "version": { "type": "string", "minLength": 1 },
+    "kind": { "const": "parity-probe" },
+    "dim": { "type": "integer", "minimum": 1 },
+    "rank": { "type": "integer", "minimum": 32 },
+    "candidates": { "type": "integer", "minimum": 3 },
+    "prompt": { "type": "string" },
+    "match": { "type": "string" },
+    "other": { "type": "string" },
+    "match_index": { "const": 0 },
+    "expected_argmax": { "type": "integer", "minimum": 0 },
+    "reference_scores": {
+      "type": "array",
+      "items": { "type": "number" },
+      "minItems": 3
+    }
+  },
+  "additionalProperties": false
+}

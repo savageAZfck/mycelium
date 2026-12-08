@@ -43,6 +43,8 @@ fn main() -> ExitCode {
         "digest" => cmd_digest(rest),
         "grow" => cmd_grow(rest),
         "score" => cmd_score(rest),
+        "export" => cmd_export(rest),
+        "parity" => cmd_parity(rest),
         "help" | "--help" | "-h" => {
             usage();
             Ok(())
@@ -70,7 +72,9 @@ fn usage() {
            mycelium forage <ledger.jsonl> --out <dir>\n\
            mycelium digest <experience-dir> --out <dir> [--seed N] [--heldout-percent P]\n\
            mycelium grow <dataset-dir> --out <dir> [--dim N] [--rank N] [--epochs N] [--batch N] [--lr X] [--seed N]\n\
-           mycelium score <adapter-dir> --prompt <text> --response <text>\n"
+           mycelium score <adapter-dir> --prompt <text> --response <text>\n\
+           mycelium export <adapter-dir> --out <dir> [--probe-prompt P] [--probe-match M] [--probe-other O] [--candidates N]\n\
+           mycelium parity <export-dir>\n"
     );
 }
 
@@ -1041,7 +1045,6 @@ fn adam_step(param: &mut [f32], grad: &[f32], m: &mut [f32], v: &mut [f32], t: u
 
 /// splitmix64: deterministic, seedable, no dependencies.
 struct Rng(u64);
-
 impl Rng {
     fn new(seed: u64) -> Self {
         Rng(seed ^ 0x9e37_79b9_7f4a_7c15)
@@ -1063,4 +1066,307 @@ impl Rng {
             xs.swap(i, j);
         }
     }
+}
+
+// ================================================================ Phase 2b
+// export: emit a coyote-apple model over the trained head
+// parity: compile + run it and compare its ranking to the reference
+//
+// The `.cy` program uses `decide` (query-vs-candidates softmax) and host
+// `argmax`, because the language has no scalar `dot`/`sum`. The probe
+// packs the true match at index 0, a decoy at index 1, and deterministic
+// fillers after that, so an argmax of 0 is the expected result.
+//
+// This verifies the CPU backend of the real toolchain. The ANE backend
+// additionally constrains `decide` to skeleton-table shapes; that port
+// is Phase 2c.
+
+fn cmd_export(args: &[String]) -> Result<(), String> {
+    let adapter = positional(args).ok_or("export: <adapter-dir> is required")?;
+    let out = flag(args, "--out").ok_or("export: --out <dir> is required")?;
+    let probe_prompt = flag(args, "--probe-prompt").unwrap_or("question about alpha number 0");
+    let probe_match = flag(args, "--probe-match").unwrap_or("alpha answer number 0");
+    let probe_other = flag(args, "--probe-other").unwrap_or("bravo answer number 0");
+    let k = parse_usize(args, "--candidates", 64)?;
+    if k < 3 {
+        return Err("export: --candidates must be >= 3".to_string());
+    }
+
+    let adapter = Path::new(adapter);
+    let meta = load_json(&adapter.join("meta.json"))?;
+    let dim = meta
+        .get("dim")
+        .and_then(Value::as_u64)
+        .ok_or("export: meta.json has no dim")? as usize;
+    let rank = meta
+        .get("rank")
+        .and_then(Value::as_u64)
+        .ok_or("export: meta.json has no rank")? as usize;
+    if rank < 32 {
+        return Err(format!(
+            "export: coyote-apple `decide` needs rank >= 32 (got {rank})"
+        ));
+    }
+    let e = read_weights(adapter, dim, rank)?;
+
+    let p = featurize(probe_prompt, dim);
+    let m = featurize(probe_match, dim);
+    let o = featurize(probe_other, dim);
+
+    let mut rng = Rng::new(0x5eed);
+    let mut rows: Vec<Vec<f32>> = Vec::with_capacity(k);
+    rows.push(m);
+    rows.push(o);
+    while rows.len() < k {
+        let mut v = vec![0f32; dim];
+        for x in v.iter_mut() {
+            *x = rng.unit() * 2.0 - 1.0;
+        }
+        let n = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+        if n > 0.0 {
+            for x in &mut v {
+                *x /= n;
+            }
+        }
+        rows.push(v);
+    }
+
+    let a = project_vec(&p, &e, dim, rank);
+    let mut scores = Vec::with_capacity(k);
+    for row in &rows {
+        let b = project_vec(row, &e, dim, rank);
+        let mut s = 0f32;
+        for j in 0..rank {
+            s += a[j] * b[j];
+        }
+        scores.push(s);
+    }
+    let mut expected = 0usize;
+    for i in 1..k {
+        if scores[i] > scores[expected] {
+            expected = i;
+        }
+    }
+
+    let out_dir = Path::new(out);
+    fs::create_dir_all(out_dir).map_err(|e| format!("mkdir {out}: {e}"))?;
+
+    // E is logical [dim, rank]; param storage is transposed [rank, dim].
+    let e_stor = transpose(&e, dim, rank);
+    // R is logical [k, dim]; param storage is transposed [dim, k].
+    let mut r_logical = Vec::with_capacity(k * dim);
+    for row in &rows {
+        r_logical.extend_from_slice(row);
+    }
+    let r_stor = transpose(&r_logical, k, dim);
+    let mut eye = vec![0f32; rank * rank];
+    for i in 0..rank {
+        eye[i * rank + i] = 1.0;
+    }
+
+    write_safetensors_f16(
+        &out_dir.join("weights.safetensors"),
+        &[
+            ("E", vec![rank, dim], e_stor),
+            ("I", vec![rank, rank], eye),
+        ],
+    )?;
+    write_safetensors_f16(
+        &out_dir.join("probe.safetensors"),
+        &[("p", vec![dim], p), ("R", vec![dim, k], r_stor)],
+    )?;
+
+    let cy = format!(
+        r#"// generated by `mycelium export` — do not edit
+invariant never_sells_self
+
+provenance {{
+    author: "mycelium"
+    purpose: "retrieval-head parity probe"
+}}
+
+param E: frozen f16[{dim}, {rank}] @ "weights.safetensors::E"
+param I: frozen f16[{rank}, {rank}] @ "weights.safetensors::I"
+param p: frozen f16[{dim}] @ "probe.safetensors::p"
+param R: frozen f16[{k}, {dim}] @ "probe.safetensors::R"
+
+fn heads(p: f16[{dim}], R: f16[{k}, {dim}], E: f16[{dim}, {rank}], I: f16[{rank}, {rank}]) -> f16[{k}] {{
+    decide(p @ E, R @ E, I, I)
+}}
+
+host fn main() -> i64 {{
+    let d = heads(p, R, E, I);
+    print("argmax", argmax(d));
+    return 0;
+}}
+"#
+    );
+    fs::write(out_dir.join("model.cy"), cy)
+        .map_err(|e| format!("write model.cy: {e}"))?;
+
+    let probe = serde_json::json!({
+        "version": FORMAT_VERSION,
+        "kind": "parity-probe",
+        "dim": dim,
+        "rank": rank,
+        "candidates": k,
+        "prompt": probe_prompt,
+        "match": probe_match,
+        "other": probe_other,
+        "match_index": 0,
+        "expected_argmax": expected,
+        "reference_scores": scores,
+    });
+    fs::write(
+        out_dir.join("probe.json"),
+        serde_json::to_string_pretty(&probe).unwrap(),
+    )
+    .map_err(|e| format!("write probe.json: {e}"))?;
+
+    println!("wrote:            {}", out_dir.display());
+    println!("candidates:       {k}");
+    println!("expected argmax:  {expected}");
+    println!("next:             mycelium parity {}", out_dir.display());
+    Ok(())
+}
+
+fn cmd_parity(args: &[String]) -> Result<(), String> {
+    let dir = positional(args).ok_or("parity: <export-dir> is required")?;
+    let dir = Path::new(dir);
+    let probe = load_json(&dir.join("probe.json"))?;
+    let expected = probe
+        .get("expected_argmax")
+        .and_then(Value::as_u64)
+        .ok_or("parity: probe.json has no expected_argmax")?;
+    let bin = find_coyote().ok_or(
+        "parity: coyote-apple not found — set COYOTE_APPLE to the binary path".to_string(),
+    )?;
+
+    let check = run_tool(&bin, &["check", "model.cy"], dir)?;
+    if !check.contains("checked") {
+        return Err(format!("parity: check did not report success:\n{check}"));
+    }
+    println!("check:  ok");
+
+    let out = run_tool(&bin, &["run", "model.cy", "-o", "cy_out", "--cpu"], dir)?;
+    let got = parse_argmax(&out)
+        .ok_or_else(|| format!("parity: no `argmax` in coyote-apple output:\n{out}"))?;
+    if got != expected {
+        return Err(format!(
+            "parity: argmax mismatch — coyote-apple={got}, reference={expected}"
+        ));
+    }
+    println!("run:    ok (argmax {got})");
+    println!("parity: ok");
+    Ok(())
+}
+
+fn read_weights(dir: &Path, dim: usize, rank: usize) -> Result<Vec<f32>, String> {
+    let path = dir.join("weights.bin");
+    let bytes = fs::read(&path).map_err(|e| format!("read {}: {e}", path.display()))?;
+    if bytes.len() != dim * rank * 4 {
+        return Err(format!(
+            "{} is {} bytes, expected {}",
+            path.display(),
+            bytes.len(),
+            dim * rank * 4
+        ));
+    }
+    Ok(bytes
+        .chunks_exact(4)
+        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect())
+}
+
+fn transpose(a: &[f32], rows: usize, cols: usize) -> Vec<f32> {
+    let mut t = vec![0f32; rows * cols];
+    for r in 0..rows {
+        for c in 0..cols {
+            t[c * rows + r] = a[r * cols + c];
+        }
+    }
+    t
+}
+
+fn write_safetensors_f16(
+    path: &Path,
+    tensors: &[(&str, Vec<usize>, Vec<f32>)],
+) -> Result<(), String> {
+    let mut header = String::from("{");
+    let mut data: Vec<u8> = Vec::new();
+    for (i, (name, shape, vals)) in tensors.iter().enumerate() {
+        if i > 0 {
+            header.push(',');
+        }
+        let start = data.len();
+        let end = start + vals.len() * 2;
+        let shape_s = shape
+            .iter()
+            .map(|d| d.to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
+        header.push_str(&format!(
+            "\"{name}\":{{\"dtype\":\"F16\",\"shape\":[{shape_s}],\"data_offsets\":[{start}, {end}]}}"
+        ));
+        for v in vals {
+            data.extend_from_slice(&half::f16::from_f32(*v).to_le_bytes());
+        }
+    }
+    header.push('}');
+    let pad = (8 - header.len() % 8) % 8;
+    header.push_str(&" ".repeat(pad));
+
+    let mut out = Vec::with_capacity(8 + header.len() + data.len());
+    out.extend_from_slice(&(header.len() as u64).to_le_bytes());
+    out.extend_from_slice(header.as_bytes());
+    out.extend_from_slice(&data);
+    fs::write(path, out).map_err(|e| format!("write {}: {e}", path.display()))
+}
+
+fn find_coyote() -> Option<String> {
+    if let Ok(p) = std::env::var("COYOTE_APPLE") {
+        if Path::new(&p).is_file() {
+            return Some(p);
+        }
+    }
+    let default = "/Users/adamclark/coyote-apple/target/release/coyote-apple";
+    if Path::new(default).is_file() {
+        return Some(default.to_string());
+    }
+    let path = std::env::var("PATH").unwrap_or_default();
+    for dir in path.split(':') {
+        let p = Path::new(dir).join("coyote-apple");
+        if p.is_file() {
+            return Some(p.to_string_lossy().to_string());
+        }
+    }
+    None
+}
+
+fn run_tool(bin: &str, args: &[&str], cwd: &Path) -> Result<String, String> {
+    let out = std::process::Command::new(bin)
+        .args(args)
+        .current_dir(cwd)
+        .output()
+        .map_err(|e| format!("spawn {bin}: {e}"))?;
+    let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+    let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+    if !out.status.success() {
+        return Err(format!(
+            "{bin} {} failed:\n{stdout}{stderr}",
+            args.join(" ")
+        ));
+    }
+    Ok(format!("{stdout}{stderr}"))
+}
+
+fn parse_argmax(text: &str) -> Option<u64> {
+    for line in text.lines() {
+        if let Some(rest) = line.trim().strip_prefix("argmax ") {
+            if let Ok(n) = rest.trim().parse::<u64>() {
+                return Some(n);
+            }
+        }
+    }
+    None
 }

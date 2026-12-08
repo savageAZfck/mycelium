@@ -17,12 +17,13 @@ Full plan: [MEGAPLAN.md](MEGAPLAN.md).
 | 0 — offline verifier | done | `keygen`, `root`, `sign`, `verify` |
 | 1 — forage + digest | done | `forage`, `digest` |
 | 2a — reference trainer | done | `grow`, `score` |
-| 2b — `gpu fn` port | planned | — |
+| 2b — coyote-apple export | done | `export`, `parity` |
+| 2c — ANE backend | planned | — |
 | 3+ — trial, graft, share | planned | — |
 
-Nothing here trains a model yet. The verifier and the data path come
-first because a growth layer that cannot be checked, or that cannot
-reproduce its own dataset, is worse than no growth layer at all.
+The verifier and the data path came first because a growth layer that
+cannot be checked, or that cannot reproduce its own dataset, is worse
+than no growth layer at all.
 
 ### Build
 
@@ -73,8 +74,33 @@ an InfoNCE objective, then writes `weights.bin`, `meta.json`, and a
 manifest with `weights_root`, `dataset_root`, held-out top-1, and a
 parity check. Same data + seed + hyperparameters → same root.
 
-This is the Phase 2a reference kernel. Phase 2b ports the identical math
-to a `coyote-apple` `gpu fn`; the artifact format stays the same.
+This is the Phase 2a reference kernel. Phase 2b emits the same head as a
+real `coyote-apple` program; the artifact format stays the same.
+
+### Export to coyote-apple and check parity
+
+```sh
+./target/release/mycelium export adapter/ --out port/ \
+  --probe-prompt "how do I reset my password?" \
+  --probe-match  "open settings, then security" \
+  --probe-other  "the warranty is one year"
+
+./target/release/mycelium parity port/
+```
+
+`export` writes:
+
+- `weights.safetensors` — the trained head (`E`) plus an identity (`I`)
+- `probe.safetensors` — the prompt, the true match, a decoy, and fillers
+- `model.cy` — a `coyote-apple` program using `decide` + `argmax`
+- `probe.json` — the reference ranking
+
+`parity` runs `coyote-apple check` and `coyote-apple run --cpu`, then
+requires the toolchain's `argmax` to equal the reference `argmax`. A
+wrong expectation fails; it does not rubber-stamp the file.
+
+Set `COYOTE_APPLE` to the binary path if it is not on `PATH` or at the
+default checkout location.
 
 ## What the proofs cover
 
@@ -91,6 +117,10 @@ root.
 the head learns a real signal on held-out data and stays near chance
 when there is no signal; batched and single-example scoring agree.
 
+**Phase 2b proves:** the trained head compiles as a `coyote-apple`
+program and its ranking on the probe matches the Rust reference exactly.
+It does not prove ANE execution; that is Phase 2c.
+
 **None of these prove:** that an adapter is good, safe, or generalizes
 beyond its split; that the base model is safe; that the data was
 representative. Later phases add those claims, and every certificate
@@ -99,10 +129,10 @@ must state what it does not prove.
 ## Layout
 
 ```
-spec/        JSON schemas: adapter, trial, graft, ledger, pairs, dataset, grow
-src/         verifier, canonical JSON, roots, forage, digest, grow, score
+spec/        JSON schemas: adapter, trial, graft, ledger, pairs, dataset, grow, probe
+src/         verifier, canonical JSON, roots, forage, digest, grow, export, parity
 docs/        threat model
-tests/       verifier, data path, and trainer tests
+tests/       verifier, data path, trainer, and coyote-apple parity tests
 receipts/    per-phase evidence
 ```
 
