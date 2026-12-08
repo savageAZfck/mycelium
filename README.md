@@ -19,7 +19,8 @@ Full plan: [MEGAPLAN.md](MEGAPLAN.md).
 | 2a — reference trainer | done | `grow`, `score` |
 | 2b — coyote-apple export | done | `export`, `parity` |
 | 2c — ANE backend | planned | — |
-| 3+ — trial, graft, share | planned | — |
+| 3 — trial gate | done | `trial` |
+| 4+ — certificate, graft, share | planned | — |
 
 The verifier and the data path came first because a growth layer that
 cannot be checked, or that cannot reproduce its own dataset, is worse
@@ -102,6 +103,22 @@ wrong expectation fails; it does not rubber-stamp the file.
 Set `COYOTE_APPLE` to the binary path if it is not on `PATH` or at the
 default checkout location.
 
+### Trial gate
+
+```sh
+./target/release/mycelium trial adapter/ --suite suite/ --out trial.json \
+  --min-gain 0.8 --key key.json
+```
+
+A suite is two JSONL files of `{name, prompt, good, bad}` cases:
+
+- `regression.jsonl` — must pass **100%**; one failure rejects.
+- `canary.jsonl` — held-out cases; pass rate must reach `--min-gain`.
+
+`trial` also re-hashes the adapter, checks the manifest's parity and
+determinism claims, and writes a signed `trial.json` with a verdict and
+the reasons for it. Fail closed: any failed gate means `reject`.
+
 ## What the proofs cover
 
 **Phase 0 proves:** the certificate's canonical bytes match its Ed25519
@@ -121,6 +138,11 @@ when there is no signal; batched and single-example scoring agree.
 program and its ranking on the probe matches the Rust reference exactly.
 It does not prove ANE execution; that is Phase 2c.
 
+**Phase 3 proves:** an adapter either clears every gate — 100% of the
+regression suite, the canary gain threshold, parity, determinism, and a
+matching weights root — or it is rejected with reasons. A single
+regression failure is enough to reject.
+
 **None of these prove:** that an adapter is good, safe, or generalizes
 beyond its split; that the base model is safe; that the data was
 representative. Later phases add those claims, and every certificate
@@ -130,9 +152,9 @@ must state what it does not prove.
 
 ```
 spec/        JSON schemas: adapter, trial, graft, ledger, pairs, dataset, grow, probe
-src/         verifier, canonical JSON, roots, forage, digest, grow, export, parity
+src/         verifier, roots, forage, digest, grow, export, parity, trial
 docs/        threat model
-tests/       verifier, data path, trainer, and coyote-apple parity tests
+tests/       verifier, data path, trainer, toolchain parity, trial gate
 receipts/    per-phase evidence
 ```
 

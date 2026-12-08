@@ -45,6 +45,7 @@ fn main() -> ExitCode {
         "score" => cmd_score(rest),
         "export" => cmd_export(rest),
         "parity" => cmd_parity(rest),
+        "trial" => cmd_trial(rest),
         "help" | "--help" | "-h" => {
             usage();
             Ok(())
@@ -74,7 +75,8 @@ fn usage() {
            mycelium grow <dataset-dir> --out <dir> [--dim N] [--rank N] [--epochs N] [--batch N] [--lr X] [--seed N]\n\
            mycelium score <adapter-dir> --prompt <text> --response <text>\n\
            mycelium export <adapter-dir> --out <dir> [--probe-prompt P] [--probe-match M] [--probe-other O] [--candidates N]\n\
-           mycelium parity <export-dir>\n"
+           mycelium parity <export-dir>\n\
+           mycelium trial <adapter-dir> --suite <dir> --out <trial.json> [--min-gain X] [--key key.json]\n"
     );
 }
 
@@ -245,40 +247,48 @@ fn load_json(path: &Path) -> Result<Value, String> {
 
 // ------------------------------------------------------------------ sign
 
-fn cmd_sign(args: &[String]) -> Result<(), String> {
-    let cert_path = positional(args).ok_or("sign: <cert.json> is required")?;
-    let key_path = flag(args, "--key").ok_or("sign: --key <key.json> is required")?;
-    let key = load_json(Path::new(key_path))?;
+fn load_signing_key(path: &Path) -> Result<SigningKey, String> {
+    let key = load_json(path)?;
     let secret = key
         .get("secret")
         .and_then(Value::as_str)
-        .ok_or("sign: key file has no `secret`")?;
-    let secret_bytes: [u8; 32] = hex::decode(secret)
-        .map_err(|e| format!("sign: bad secret hex: {e}"))?
+        .ok_or_else(|| format!("{}: key file has no `secret`", path.display()))?;
+    let bytes: [u8; 32] = hex::decode(secret)
+        .map_err(|e| format!("{}: bad secret hex: {e}", path.display()))?
         .try_into()
-        .map_err(|_| "sign: secret must be 32 bytes".to_string())?;
-    let signing = SigningKey::from_bytes(&secret_bytes);
-    let vk = signing.verifying_key();
+        .map_err(|_| format!("{}: secret must be 32 bytes", path.display()))?;
+    Ok(SigningKey::from_bytes(&bytes))
+}
 
-    let cert = load_json(Path::new(cert_path))?;
-    let body = unsigned(&cert);
-    let sig = signing.sign(canonical(&body).as_bytes());
-
+/// Sign the canonical unsigned view of a JSON value, adding `signer` and
+/// `signature`.
+fn sign_body(body: Value, key: &SigningKey) -> Value {
+    let sig = key.sign(canonical(&body).as_bytes());
     let mut out = body;
     if let Value::Object(ref mut m) = out {
         m.insert(
             "signer".to_string(),
-            Value::String(hex::encode(vk.to_bytes())),
+            Value::String(hex::encode(key.verifying_key().to_bytes())),
         );
         m.insert(
             "signature".to_string(),
             Value::String(hex::encode(sig.to_bytes())),
         );
     }
+    out
+}
+
+fn cmd_sign(args: &[String]) -> Result<(), String> {
+    let cert_path = positional(args).ok_or("sign: <cert.json> is required")?;
+    let key_path = flag(args, "--key").ok_or("sign: --key <key.json> is required")?;
+    let signing = load_signing_key(Path::new(key_path))?;
+
+    let cert = load_json(Path::new(cert_path))?;
+    let out = sign_body(unsigned(&cert), &signing);
     fs::write(cert_path, serde_json::to_string_pretty(&out).unwrap())
         .map_err(|e| format!("write {cert_path}: {e}"))?;
     println!("signed {cert_path}");
-    println!("signer: {}", hex::encode(vk.to_bytes()));
+    println!("signer: {}", hex::encode(signing.verifying_key().to_bytes()));
     Ok(())
 }
 
@@ -868,44 +878,47 @@ fn cmd_score(args: &[String]) -> Result<(), String> {
     let dir = positional(args).ok_or("score: <adapter-dir> is required")?;
     let prompt = flag(args, "--prompt").ok_or("score: --prompt <text> is required")?;
     let response = flag(args, "--response").ok_or("score: --response <text> is required")?;
-    let dir = Path::new(dir);
-
-    let meta = load_json(&dir.join("meta.json"))?;
-    let dim = meta
-        .get("dim")
-        .and_then(Value::as_u64)
-        .ok_or("score: meta.json has no dim")? as usize;
-    let rank = meta
-        .get("rank")
-        .and_then(Value::as_u64)
-        .ok_or("score: meta.json has no rank")? as usize;
-
-    let bytes = fs::read(dir.join("weights.bin"))
-        .map_err(|e| format!("read weights.bin: {e}"))?;
-    if bytes.len() != dim * rank * 4 {
-        return Err(format!(
-            "score: weights.bin is {} bytes, expected {}",
-            bytes.len(),
-            dim * rank * 4
-        ));
-    }
-    let e: Vec<f32> = bytes
-        .chunks_exact(4)
-        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-        .collect();
-
-    let vp = featurize(prompt, dim);
-    let vr = featurize(response, dim);
-    let mut a = vec![0f32; rank];
-    let mut b = vec![0f32; rank];
-    project(&vp, &e, dim, rank, &mut a);
-    project(&vr, &e, dim, rank, &mut b);
-    let mut s = 0f32;
-    for k in 0..rank {
-        s += a[k] * b[k];
-    }
-    println!("{:.6}", s / (rank as f32).sqrt());
+    let adapter = Adapter::load(Path::new(dir))?;
+    println!("{:.6}", adapter.score(prompt, response));
     Ok(())
+}
+
+/// A loaded retrieval head: dim × rank weights and the two operations
+/// every gate needs.
+struct Adapter {
+    dim: usize,
+    rank: usize,
+    e: Vec<f32>,
+}
+
+impl Adapter {
+    fn load(dir: &Path) -> Result<Self, String> {
+        let meta = load_json(&dir.join("meta.json"))?;
+        let dim = meta
+            .get("dim")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| format!("{}: meta.json has no dim", dir.display()))?
+            as usize;
+        let rank = meta
+            .get("rank")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| format!("{}: meta.json has no rank", dir.display()))?
+            as usize;
+        let e = read_weights(dir, dim, rank)?;
+        Ok(Adapter { dim, rank, e })
+    }
+
+    fn score(&self, prompt: &str, response: &str) -> f32 {
+        let p = featurize(prompt, self.dim);
+        let r = featurize(response, self.dim);
+        let a = project_vec(&p, &self.e, self.dim, self.rank);
+        let b = project_vec(&r, &self.e, self.dim, self.rank);
+        let mut s = 0f32;
+        for k in 0..self.rank {
+            s += a[k] * b[k];
+        }
+        s / (self.rank as f32).sqrt()
+    }
 }
 
 fn read_pairs(path: &Path) -> Result<Vec<Pair>, String> {
@@ -1369,4 +1382,217 @@ fn parse_argmax(text: &str) -> Option<u64> {
         }
     }
     None
+}
+
+// ================================================================ Phase 3
+// trial: the fail-closed gate between a grown adapter and a graft.
+
+#[derive(Debug, Deserialize)]
+struct Case {
+    #[serde(default)]
+    name: Option<String>,
+    prompt: String,
+    good: String,
+    bad: String,
+}
+
+fn cmd_trial(args: &[String]) -> Result<(), String> {
+    let adapter_dir = positional(args).ok_or("trial: <adapter-dir> is required")?;
+    let suite_dir = flag(args, "--suite").ok_or("trial: --suite <dir> is required")?;
+    let out = flag(args, "--out").ok_or("trial: --out <trial.json> is required")?;
+    let min_gain: f64 = match flag(args, "--min-gain") {
+        Some(s) => s.parse().map_err(|e| format!("trial: bad --min-gain: {e}"))?,
+        None => 0.8,
+    };
+    if !(0.0..=1.0).contains(&min_gain) {
+        return Err("trial: --min-gain must be 0..=1".to_string());
+    }
+
+    let adapter_path = Path::new(adapter_dir);
+    let adapter = Adapter::load(adapter_path)?;
+    let manifest = load_json(&adapter_path.join("manifest.json"))?;
+
+    let suite = Path::new(suite_dir);
+    let regression = read_cases(&suite.join("regression.jsonl"))?;
+    if regression.is_empty() {
+        return Err("trial: regression.jsonl is missing or empty".to_string());
+    }
+    let canary_path = suite.join("canary.jsonl");
+    let canary = if canary_path.is_file() {
+        read_cases(&canary_path)?
+    } else {
+        Vec::new()
+    };
+
+    let (r_pass, r_fail, r_details) = evaluate(&adapter, &regression);
+    let (c_pass, c_fail, c_details) = evaluate(&adapter, &canary);
+    let c_total = canary.len();
+    let c_rate = if c_total == 0 {
+        0.0
+    } else {
+        c_pass as f64 / c_total as f64
+    };
+    let gain = if c_total == 0 { 0.0 } else { c_rate - 0.5 };
+
+    let actual_weights = hash_files(adapter_path, &["weights.bin", "meta.json"])?;
+    let declared_weights = manifest
+        .get("weights_root")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let weights_match = actual_weights == declared_weights;
+    let parity = manifest.get("parity").and_then(Value::as_f64).unwrap_or(0.0);
+    let deterministic = manifest
+        .get("deterministic")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+
+    let mut reasons = Vec::new();
+    if r_fail > 0 {
+        reasons.push(format!(
+            "regression: {r_fail} of {} cases failed{}",
+            regression.len(),
+            detail_suffix(&r_details)
+        ));
+    }
+    if !weights_match {
+        reasons.push("weights do not match the manifest root".to_string());
+    }
+    if !deterministic {
+        reasons.push("manifest does not claim determinism".to_string());
+    }
+    if parity < 0.995 {
+        reasons.push(format!("parity {parity:.4} is below 0.995"));
+    }
+    if c_total == 0 {
+        reasons.push("no canary suite: gain is unproven".to_string());
+    } else if c_rate < min_gain {
+        reasons.push(format!(
+            "canary rate {c_rate:.3} is below {min_gain:.3}{}",
+            detail_suffix(&c_details)
+        ));
+    }
+
+    let verdict = if reasons.is_empty() { "accept" } else { "reject" };
+
+    let mut suite_files: Vec<String> = vec!["regression.jsonl".to_string()];
+    if canary_path.is_file() {
+        suite_files.push("canary.jsonl".to_string());
+    }
+    let suite_root = hash_files_list(suite, &suite_files)?;
+
+    let mut report = serde_json::json!({
+        "version": FORMAT_VERSION,
+        "kind": "trial",
+        "adapter_root": actual_weights,
+        "suite_root": suite_root,
+        "regression": {"passed": r_pass, "failed": r_fail, "total": regression.len()},
+        "canary": {"passed": c_pass, "failed": c_fail, "total": c_total, "rate": c_rate},
+        "gain": gain,
+        "parity": parity,
+        "deterministic": deterministic,
+        "weights_match": weights_match,
+        "verdict": verdict,
+        "reasons": reasons,
+        "created_at": rfc3339_now(),
+    });
+    if let Some(key) = flag(args, "--key") {
+        let signing = load_signing_key(Path::new(key))?;
+        report = sign_body(report, &signing);
+    }
+    fs::write(out, serde_json::to_string_pretty(&report).unwrap())
+        .map_err(|e| format!("write {out}: {e}"))?;
+
+    println!("regression: {r_pass}/{}", regression.len());
+    println!("canary:     {c_pass}/{c_total} (rate {c_rate:.3}, gain {gain:+.3})");
+    println!("parity:     {parity:.6}");
+    println!("verdict:    {verdict}");
+    if let Some(rs) = report.get("reasons").and_then(Value::as_array) {
+        for r in rs {
+            println!("  - {}", r.as_str().unwrap_or(""));
+        }
+    }
+    Ok(())
+}
+
+fn detail_suffix(details: &[String]) -> String {
+    if details.is_empty() {
+        String::new()
+    } else {
+        format!(" ({})", details.join("; "))
+    }
+}
+
+fn evaluate(adapter: &Adapter, cases: &[Case]) -> (usize, usize, Vec<String>) {
+    let mut pass = 0usize;
+    let mut fail = 0usize;
+    let mut details = Vec::new();
+    for (i, c) in cases.iter().enumerate() {
+        let good = adapter.score(&c.prompt, &c.good);
+        let bad = adapter.score(&c.prompt, &c.bad);
+        if good > bad {
+            pass += 1;
+        } else {
+            fail += 1;
+            if details.len() < 3 {
+                details.push(format!(
+                    "{}: good {good:.3} <= bad {bad:.3}",
+                    c.name.clone().unwrap_or_else(|| format!("case{i}"))
+                ));
+            }
+        }
+    }
+    (pass, fail, details)
+}
+
+fn read_cases(path: &Path) -> Result<Vec<Case>, String> {
+    let text = fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+    let mut out = Vec::new();
+    for (n, line) in text.lines().enumerate() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        out.push(
+            serde_json::from_str::<Case>(line)
+                .map_err(|e| format!("parse {}:{}: {e}", path.display(), n + 1))?,
+        );
+    }
+    Ok(out)
+}
+
+fn hash_files_list(dir: &Path, rels: &[String]) -> Result<String, String> {
+    let refs: Vec<&str> = rels.iter().map(String::as_str).collect();
+    hash_files(dir, &refs)
+}
+
+/// RFC 3339 UTC without a date library. Days-from-civil is the standard
+/// inverse of Howard Hinnant's civil-from-days algorithm.
+fn rfc3339_now() -> String {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let days = secs.div_euclid(86_400);
+    let sod = secs.rem_euclid(86_400);
+    let (y, m, d) = civil_from_days(days);
+    format!(
+        "{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z",
+        sod / 3600,
+        (sod % 3600) / 60,
+        sod % 60
+    )
+}
+
+fn civil_from_days(z: i64) -> (i64, u32, u32) {
+    let z = z + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    (y + if m <= 2 { 1 } else { 0 }, m, d)
 }

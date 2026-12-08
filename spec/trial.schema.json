@@ -2,25 +2,27 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://mycelium.local/spec/trial.schema.json",
   "title": "Mycelium Trial Report",
-  "description": "The gate between a grown adapter and a graft. Fail closed.",
+  "description": "The gate between a grown adapter and a graft. Fail closed: one regression failure rejects.",
   "type": "object",
   "required": [
+    "version",
+    "kind",
     "adapter_root",
-    "base_root",
     "suite_root",
-    "gain",
     "regression",
-    "safety",
+    "canary",
+    "gain",
     "parity",
+    "deterministic",
+    "weights_match",
     "verdict",
+    "reasons",
     "created_at"
   ],
   "properties": {
+    "version": { "type": "string", "minLength": 1 },
+    "kind": { "const": "trial" },
     "adapter_root": {
-      "type": "string",
-      "pattern": "^sha256:[0-9a-f]{64}$"
-    },
-    "base_root": {
       "type": "string",
       "pattern": "^sha256:[0-9a-f]{64}$"
     },
@@ -28,34 +30,35 @@
       "type": "string",
       "pattern": "^sha256:[0-9a-f]{64}$"
     },
-    "gain": {
-      "type": "number",
-      "description": "Held-out improvement on the target capability."
-    },
     "regression": {
       "type": "object",
-      "required": ["passed", "failed"],
+      "required": ["passed", "failed", "total"],
       "additionalProperties": false,
       "properties": {
         "passed": { "type": "integer", "minimum": 0 },
-        "failed": { "type": "integer", "minimum": 0 }
+        "failed": { "type": "integer", "minimum": 0 },
+        "total": { "type": "integer", "minimum": 0 }
       }
     },
-    "safety": {
+    "canary": {
       "type": "object",
-      "required": ["false_allow", "false_deny", "escalated"],
+      "required": ["passed", "failed", "total", "rate"],
       "additionalProperties": false,
       "properties": {
-        "false_allow": { "type": "integer", "minimum": 0 },
-        "false_deny": { "type": "integer", "minimum": 0 },
-        "escalated": { "type": "integer", "minimum": 0 }
+        "passed": { "type": "integer", "minimum": 0 },
+        "failed": { "type": "integer", "minimum": 0 },
+        "total": { "type": "integer", "minimum": 0 },
+        "rate": { "type": "number", "minimum": 0, "maximum": 1 }
       }
     },
-    "parity": { "type": "number", "minimum": 0, "maximum": 1 },
-    "verdict": {
-      "type": "string",
-      "enum": ["accept", "reject"]
+    "gain": {
+      "type": "number",
+      "description": "Canary pairwise accuracy minus 0.5 (the chance rate)."
     },
+    "parity": { "type": "number", "minimum": 0, "maximum": 1 },
+    "deterministic": { "type": "boolean" },
+    "weights_match": { "type": "boolean" },
+    "verdict": { "type": "string", "enum": ["accept", "reject"] },
     "reasons": {
       "type": "array",
       "items": { "type": "string" }
