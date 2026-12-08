@@ -1,9 +1,14 @@
 [package]
-name = "mycelium"
+name = "mycelium-adapters"
 version = "0.1.0"
 edition = "2021"
-license-file = "LICENSE"
+license = "MIT"
 description = "On-device continual learning for sovereign organisms: grow, prove, trial, graft, roll back"
+repository = "https://github.com/savageAZfck/mycelium"
+homepage = "https://github.com/savageAZfck/mycelium"
+readme = "README.md"
+keywords = ["continual-learning", "adapter", "provenance", "apple-silicon", "cli"]
+categories = ["machine-learning", "command-line-utilities"]
 
 [[bin]]
 name = "mycelium"

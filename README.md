@@ -160,5 +160,6 @@ receipts/    per-phase evidence
 
 ## License
 
-Same terms as the rest of the sovereign stack: read, audit, modify, and
-redistribute non-commercially; commercial use requires written consent.
+MIT. See [LICENSE](LICENSE). The `coyote-apple` toolchain this crate
+targets keeps its own source-available license; this crate is
+independent tooling.
