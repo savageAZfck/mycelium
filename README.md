@@ -10,13 +10,17 @@ be shared across a mesh as signed artifacts, never as raw data.
 
 Full plan: [MEGAPLAN.md](MEGAPLAN.md).
 
-## Phase 0 (this crate)
+## What works today
 
-The first deliverable is the **offline verifier** and the artifact
-schemas. Nothing here trains a model yet. It answers one question:
+| Phase | Status | Command |
+|---|---|---|
+| 0 — offline verifier | done | `keygen`, `root`, `sign`, `verify` |
+| 1 — forage + digest | done | `forage`, `digest` |
+| 2+ — grow, trial, graft, share | planned | — |
 
-> Given an adapter certificate, its artifact directory, and a public key,
-> can a stranger verify it without trusting the producer?
+Nothing here trains a model yet. The verifier and the data path come
+first because a growth layer that cannot be checked, or that cannot
+reproduce its own dataset, is worse than no growth layer at all.
 
 ### Build
 
@@ -24,47 +28,58 @@ schemas. Nothing here trains a model yet. It answers one question:
 cargo build --release
 ```
 
-### Use
+### Verify an adapter offline
 
 ```sh
-# make a dev keypair (do not use for production)
 ./target/release/mycelium keygen --out key.json
-
-# compute the root of an artifact directory
 ./target/release/mycelium root adapter/
-
-# sign a certificate (removes any existing signature first)
 ./target/release/mycelium sign adapter/cert.json --key key.json
-
-# verify offline: signature + artifact root
 ./target/release/mycelium verify adapter/cert.json \
   --artifact adapter/ --pubkey <hex-public-key>
 ```
 
 Exit code is `0` only when every check passes.
 
-### What Phase 0 proves
+### Turn a ledger into a reproducible dataset
 
-- the certificate's canonical bytes match the signature
-- the artifact directory hashes to the declared `weights_root`
-- a flipped byte, an extra file, a missing shard, or a swapped key fails
+```sh
+# ledger.jsonl: one JSON object per line (see spec/ledger.schema.json)
+./target/release/mycelium forage ledger.jsonl --out experience/
+./target/release/mycelium digest experience/ --out dataset/ \
+  --seed 7 --heldout-percent 20
+```
 
-### What Phase 0 does not prove
+`forage` pairs each user turn with the next assistant turn, drops
+slash/bang commands and refusals, and records provenance back to the two
+ledger lines. `digest` normalizes and dedupes prompts, assigns a stable
+held-out split by hash, and writes a manifest with `content_root`.
 
-- that the adapter is good, safe, or generalizes
-- that the base model is safe
-- that the training data was representative
+The same ledger and seed always produce the same `content_root`.
 
-Those are later phases. The certificate must say so.
+## What the proofs cover
+
+**Phase 0 proves:** the certificate's canonical bytes match its Ed25519
+signature; the artifact directory hashes to the declared `weights_root`;
+a pinned key must match the certificate's declared signer; a flipped
+byte, an extra file, a missing shard, or a swapped key fails.
+
+**Phase 1 proves:** a dataset is reproducible from a ledger and a seed;
+train and held-out never share an example; a changed ledger changes the
+root.
+
+**Neither proves:** that an adapter is good, safe, or generalizes; that
+the base model is safe; that the data was representative. Later phases
+add those claims, and every certificate must state what it does not
+prove.
 
 ## Layout
 
 ```
-spec/        JSON schemas for adapter, trial, graft
-src/         verifier, canonical JSON, directory root
+spec/        JSON schemas: adapter, trial, graft, ledger, pairs, dataset
+src/         verifier, canonical JSON, directory root, forage, digest
 docs/        threat model
-suites/      regression / adversarial / canary cases (Phase 3)
-receipts/    certificates and proofs
+tests/       end-to-end verifier and data-path tests
+receipts/    per-phase evidence
 ```
 
 ## License

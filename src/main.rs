@@ -1,23 +1,31 @@
-//! mycelium — Phase 0: offline verification for certified adapters.
+//! mycelium — on-device continual learning.
 //!
-//! The only job of this binary today is to answer one question without
-//! trusting the producer:
+//! Phase 0 answers one question without trusting the producer:
 //!
 //!   given a certificate, an artifact directory, and a public key,
 //!   do the bytes and the signature match?
 //!
-//! Everything else (forage, digest, grow, trial, graft, share) lands in
-//! later phases. The verifier is first because a growth layer that cannot
-//! be checked is worse than no growth layer at all.
+//! Phase 1 turns a verified interaction ledger into a reproducible
+//! dataset:
+//!
+//!   forage  ledger.jsonl  -> experience/pairs.jsonl
+//!   digest  experience/   -> dataset/{train,heldout}.jsonl
+//!
+//! Training (grow), the trial gate, grafting, and sharing land later. The
+//! verifier came first because a growth layer that cannot be checked is
+//! worse than no growth layer at all.
 
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
 use std::process::ExitCode;
 
 const ROOT_PREFIX: &str = "sha256:";
+const FORMAT_VERSION: &str = "0.1.0";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -31,6 +39,8 @@ fn main() -> ExitCode {
         "root" => cmd_root(rest),
         "sign" => cmd_sign(rest),
         "verify" => cmd_verify(rest),
+        "forage" => cmd_forage(rest),
+        "digest" => cmd_digest(rest),
         "help" | "--help" | "-h" => {
             usage();
             Ok(())
@@ -48,13 +58,15 @@ fn main() -> ExitCode {
 
 fn usage() {
     eprintln!(
-        "mycelium — on-device continual learning (Phase 0: verifier)\n\
+        "mycelium — on-device continual learning\n\
          \n\
          usage:\n\
            mycelium keygen --out key.json\n\
            mycelium root <dir>\n\
            mycelium sign <cert.json> --key key.json\n\
-           mycelium verify <cert.json> [--artifact <dir>] [--pubkey <hex>]\n"
+           mycelium verify <cert.json> [--artifact <dir>] [--pubkey <hex>]\n\
+           mycelium forage <ledger.jsonl> --out <dir>\n\
+           mycelium digest <experience-dir> --out <dir> [--seed N] [--heldout-percent P]\n"
     );
 }
 
@@ -334,4 +346,296 @@ fn cmd_verify(args: &[String]) -> Result<(), String> {
 
     println!("verified");
     Ok(())
+}
+
+// ================================================================ Phase 1
+// forage: ledger -> experience pairs
+// digest: experience -> reproducible train/heldout dataset
+
+/// One line of a verified interaction ledger.
+///
+/// `session`, `turn`, `role`, and `content` are required. `hash` is the
+/// ledger's own content hash when it has one; `ts` is informational and
+/// never enters a root. Unknown fields are ignored.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct LedgerLine {
+    session: String,
+    turn: i64,
+    role: String,
+    content: String,
+    #[serde(default)]
+    hash: Option<String>,
+    #[serde(default)]
+    ts: Option<String>,
+}
+
+/// A prompt/response pair with provenance back to the ledger lines.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct Pair {
+    id: String,
+    session: String,
+    turn: i64,
+    prompt: String,
+    response: String,
+    source: Vec<String>,
+}
+
+fn cmd_forage(args: &[String]) -> Result<(), String> {
+    let input = positional(args).ok_or("forage: <ledger.jsonl> is required")?;
+    let out = flag(args, "--out").ok_or("forage: --out <dir> is required")?;
+    let text = fs::read_to_string(input).map_err(|e| format!("read {input}: {e}"))?;
+
+    let mut sessions: BTreeMap<String, Vec<LedgerLine>> = BTreeMap::new();
+    let mut malformed = 0usize;
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        match serde_json::from_str::<LedgerLine>(line) {
+            Ok(l) => sessions.entry(l.session.clone()).or_default().push(l),
+            Err(_) => malformed += 1,
+        }
+    }
+    let session_count = sessions.len();
+
+    let mut pairs = Vec::new();
+    let mut skipped = malformed;
+    for (session, mut lines) in sessions {
+        lines.sort_by_key(|l| l.turn);
+        let mut i = 0;
+        while i + 1 < lines.len() {
+            let (u, a) = (&lines[i], &lines[i + 1]);
+            if u.role == "user" && a.role == "assistant" {
+                if u.content.trim().is_empty()
+                    || a.content.trim().is_empty()
+                    || is_control(&u.content)
+                    || is_refusal(&a.content)
+                {
+                    skipped += 1;
+                } else {
+                    pairs.push(make_pair(&session, u, a));
+                }
+                i += 2;
+            } else {
+                i += 1;
+            }
+        }
+    }
+    pairs.sort_by(|a, b| (a.session.as_str(), a.turn).cmp(&(b.session.as_str(), b.turn)));
+
+    let out_dir = Path::new(out);
+    fs::create_dir_all(out_dir).map_err(|e| format!("mkdir {out}: {e}"))?;
+    write_jsonl(&out_dir.join("pairs.jsonl"), &pairs)?;
+    let pairs_root = hash_files(out_dir, &["pairs.jsonl"])?;
+    let manifest = serde_json::json!({
+        "version": FORMAT_VERSION,
+        "kind": "experience",
+        "pairs": pairs.len(),
+        "sessions": session_count,
+        "skipped": skipped,
+        "pairs_root": pairs_root,
+    });
+    fs::write(
+        out_dir.join("manifest.json"),
+        serde_json::to_string_pretty(&manifest).unwrap(),
+    )
+    .map_err(|e| format!("write manifest: {e}"))?;
+
+    println!("pairs:     {}", pairs.len());
+    println!("sessions:  {session_count}");
+    println!("skipped:   {skipped}");
+    println!("root:      {pairs_root}");
+    Ok(())
+}
+
+fn make_pair(session: &str, u: &LedgerLine, a: &LedgerLine) -> Pair {
+    let mut h = Sha256::new();
+    h.update(session.as_bytes());
+    h.update([0u8]);
+    h.update(u.turn.to_le_bytes());
+    h.update([0u8]);
+    h.update(u.content.as_bytes());
+    h.update([0u8]);
+    h.update(a.content.as_bytes());
+    let id = format!("{ROOT_PREFIX}{}", hex::encode(h.finalize()));
+    let source = vec![
+        u.hash.clone().unwrap_or_else(|| line_hash(u)),
+        a.hash.clone().unwrap_or_else(|| line_hash(a)),
+    ];
+    Pair {
+        id,
+        session: session.to_string(),
+        turn: u.turn,
+        prompt: u.content.clone(),
+        response: a.content.clone(),
+        source,
+    }
+}
+
+fn line_hash(line: &LedgerLine) -> String {
+    let mut h = Sha256::new();
+    h.update(line.session.as_bytes());
+    h.update([0u8]);
+    h.update(line.turn.to_le_bytes());
+    h.update([0u8]);
+    h.update(line.role.as_bytes());
+    h.update([0u8]);
+    h.update(line.content.as_bytes());
+    format!("{ROOT_PREFIX}{}", hex::encode(h.finalize()))
+}
+
+/// Slash/bang commands and system scaffolding are not experience.
+fn is_control(prompt: &str) -> bool {
+    let p = prompt.trim_start();
+    p.starts_with('/') || p.starts_with('!') || p.starts_with("system:")
+}
+
+/// A refusal teaches nothing about the desired behavior.
+fn is_refusal(response: &str) -> bool {
+    let r = response.trim_start().to_lowercase();
+    [
+        "i can't",
+        "i cannot",
+        "i'm sorry",
+        "i am sorry",
+        "i won't",
+        "i will not",
+        "as an ai",
+    ]
+    .iter()
+    .any(|p| r.starts_with(p))
+}
+
+fn cmd_digest(args: &[String]) -> Result<(), String> {
+    let input = positional(args).ok_or("digest: <experience-dir> is required")?;
+    let out = flag(args, "--out").ok_or("digest: --out <dir> is required")?;
+    let seed: u64 = match flag(args, "--seed") {
+        Some(s) => s.parse().map_err(|e| format!("digest: bad --seed: {e}"))?,
+        None => 0,
+    };
+    let heldout_percent: u64 = match flag(args, "--heldout-percent") {
+        Some(s) => s
+            .parse()
+            .map_err(|e| format!("digest: bad --heldout-percent: {e}"))?,
+        None => 20,
+    };
+    if heldout_percent > 100 {
+        return Err("digest: --heldout-percent must be 0..=100".to_string());
+    }
+
+    let in_dir = Path::new(input);
+    let pairs_path = in_dir.join("pairs.jsonl");
+    let text = fs::read_to_string(&pairs_path)
+        .map_err(|e| format!("read {}: {e}", pairs_path.display()))?;
+    let mut pairs: Vec<Pair> = Vec::new();
+    for (n, line) in text.lines().enumerate() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let p = serde_json::from_str::<Pair>(line)
+            .map_err(|e| format!("parse {}:{}: {e}", pairs_path.display(), n + 1))?;
+        pairs.push(p);
+    }
+    pairs.sort_by(|a, b| (a.session.as_str(), a.turn).cmp(&(b.session.as_str(), b.turn)));
+
+    let mut seen = BTreeSet::new();
+    let mut train: Vec<Pair> = Vec::new();
+    let mut heldout: Vec<Pair> = Vec::new();
+    let mut duplicates = 0usize;
+    for p in pairs {
+        if !seen.insert(normalize(&p.prompt)) {
+            duplicates += 1;
+            continue;
+        }
+        if in_heldout(&p.session, &p.id, seed, heldout_percent) {
+            heldout.push(p);
+        } else {
+            train.push(p);
+        }
+    }
+
+    let out_dir = Path::new(out);
+    fs::create_dir_all(out_dir).map_err(|e| format!("mkdir {out}: {e}"))?;
+    write_jsonl(&out_dir.join("train.jsonl"), &train)?;
+    write_jsonl(&out_dir.join("heldout.jsonl"), &heldout)?;
+    let content_root = hash_files(out_dir, &["train.jsonl", "heldout.jsonl"])?;
+    let source_root = hash_files(in_dir, &["pairs.jsonl"])?;
+    let manifest = serde_json::json!({
+        "version": FORMAT_VERSION,
+        "kind": "dataset",
+        "seed": seed,
+        "heldout_percent": heldout_percent,
+        "source_root": source_root,
+        "content_root": content_root,
+        "train": train.len(),
+        "heldout": heldout.len(),
+        "duplicates": duplicates,
+    });
+    fs::write(
+        out_dir.join("manifest.json"),
+        serde_json::to_string_pretty(&manifest).unwrap(),
+    )
+    .map_err(|e| format!("write manifest: {e}"))?;
+
+    println!("train:     {}", train.len());
+    println!("heldout:   {}", heldout.len());
+    println!("duplicates: {duplicates}");
+    println!("root:      {content_root}");
+    Ok(())
+}
+
+/// Lowercase and collapse whitespace so near-identical prompts collapse.
+fn normalize(prompt: &str) -> String {
+    prompt
+        .split_whitespace()
+        .map(|w| w.to_lowercase())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Stable held-out assignment: a hash of (seed, session, id) decides.
+fn in_heldout(session: &str, id: &str, seed: u64, percent: u64) -> bool {
+    if percent == 0 {
+        return false;
+    }
+    if percent >= 100 {
+        return true;
+    }
+    let mut h = Sha256::new();
+    h.update(seed.to_le_bytes());
+    h.update(session.as_bytes());
+    h.update([0u8]);
+    h.update(id.as_bytes());
+    let digest = h.finalize();
+    let mut n = [0u8; 8];
+    n.copy_from_slice(&digest[..8]);
+    u64::from_le_bytes(n) % 100 < percent
+}
+
+fn write_jsonl<T: Serialize>(path: &Path, rows: &[T]) -> Result<(), String> {
+    let mut buf = String::new();
+    for row in rows {
+        buf.push_str(&serde_json::to_string(row).unwrap());
+        buf.push('\n');
+    }
+    fs::write(path, buf).map_err(|e| format!("write {}: {e}", path.display()))
+}
+
+/// Root over an explicit, ordered list of files inside `dir`.
+///
+/// The same construction as `dir_root`, so a directory whose only files
+/// are these hashes to the same value.
+fn hash_files(dir: &Path, rels: &[&str]) -> Result<String, String> {
+    let mut hasher = Sha256::new();
+    for rel in rels {
+        let path = dir.join(rel);
+        let bytes = fs::read(&path).map_err(|e| format!("read {}: {e}", path.display()))?;
+        hasher.update(rel.as_bytes());
+        hasher.update([0u8]);
+        hasher.update((bytes.len() as u64).to_le_bytes());
+        hasher.update(&bytes);
+    }
+    Ok(format!("{ROOT_PREFIX}{}", hex::encode(hasher.finalize())))
 }

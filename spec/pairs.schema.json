@@ -1,0 +1,27 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://mycelium.local/spec/pairs.schema.json",
+  "title": "Mycelium Experience Pair",
+  "description": "A prompt/response pair with provenance back to two ledger lines. JSONL: one object per line.",
+  "type": "object",
+  "required": ["id", "session", "turn", "prompt", "response", "source"],
+  "properties": {
+    "id": {
+      "type": "string",
+      "pattern": "^sha256:[0-9a-f]{64}$",
+      "description": "Hash of session, turn, prompt, and response."
+    },
+    "session": { "type": "string", "minLength": 1 },
+    "turn": { "type": "integer", "minimum": 0 },
+    "prompt": { "type": "string", "minLength": 1 },
+    "response": { "type": "string", "minLength": 1 },
+    "source": {
+      "type": "array",
+      "minItems": 2,
+      "maxItems": 2,
+      "items": { "type": "string" },
+      "description": "Hashes of the user and assistant ledger lines, in that order."
+    }
+  },
+  "additionalProperties": false
+}

@@ -1,0 +1,42 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://mycelium.local/spec/dataset.schema.json",
+  "title": "Mycelium Dataset Manifest",
+  "description": "Written beside train.jsonl and heldout.jsonl. content_root hashes exactly those two files, in that order.",
+  "type": "object",
+  "required": [
+    "version",
+    "kind",
+    "seed",
+    "heldout_percent",
+    "source_root",
+    "content_root",
+    "train",
+    "heldout",
+    "duplicates"
+  ],
+  "properties": {
+    "version": { "type": "string", "minLength": 1 },
+    "kind": { "const": "dataset" },
+    "seed": { "type": "integer", "minimum": 0 },
+    "heldout_percent": { "type": "integer", "minimum": 0, "maximum": 100 },
+    "source_root": {
+      "type": "string",
+      "pattern": "^sha256:[0-9a-f]{64}$",
+      "description": "Root over the experience pairs.jsonl this dataset came from."
+    },
+    "content_root": {
+      "type": "string",
+      "pattern": "^sha256:[0-9a-f]{64}$",
+      "description": "Root over train.jsonl then heldout.jsonl."
+    },
+    "train": { "type": "integer", "minimum": 0 },
+    "heldout": { "type": "integer", "minimum": 0 },
+    "duplicates": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Pairs dropped because a normalized prompt was already seen."
+    }
+  },
+  "additionalProperties": false
+}

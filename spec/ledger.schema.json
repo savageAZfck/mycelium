@@ -1,0 +1,35 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://mycelium.local/spec/ledger.schema.json",
+  "title": "Mycelium Interaction Ledger Line",
+  "description": "One turn of a verified interaction ledger. JSONL: one object per line. Unknown fields are ignored.",
+  "type": "object",
+  "required": ["session", "turn", "role", "content"],
+  "properties": {
+    "session": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Conversation identifier; all turns of one conversation share it."
+    },
+    "turn": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Monotonic position within the session."
+    },
+    "role": {
+      "type": "string",
+      "enum": ["user", "assistant", "system", "tool"]
+    },
+    "content": { "type": "string" },
+    "hash": {
+      "type": "string",
+      "pattern": "^sha256:[0-9a-f]{64}$",
+      "description": "The ledger's own content hash, when it has one. Carried into pair provenance."
+    },
+    "ts": {
+      "type": "string",
+      "format": "date-time",
+      "description": "Informational; never enters a dataset root."
+    }
+  }
+}
