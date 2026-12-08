@@ -1,0 +1,52 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://mycelium.local/spec/graft.schema.json",
+  "title": "Mycelium Graft Record",
+  "description": "An atomic, reversible application of an adapter to an organism.",
+  "type": "object",
+  "required": [
+    "organism",
+    "base_root",
+    "adapter_root",
+    "trial_root",
+    "action",
+    "canary",
+    "created_at"
+  ],
+  "properties": {
+    "organism": { "type": "string", "minLength": 1 },
+    "base_root": {
+      "type": "string",
+      "pattern": "^sha256:[0-9a-f]{64}$"
+    },
+    "adapter_root": {
+      "type": "string",
+      "pattern": "^sha256:[0-9a-f]{64}$"
+    },
+    "trial_root": {
+      "type": "string",
+      "pattern": "^sha256:[0-9a-f]{64}$"
+    },
+    "action": {
+      "type": "string",
+      "enum": ["graft", "rollback"]
+    },
+    "canary": {
+      "type": "object",
+      "required": ["percent"],
+      "additionalProperties": false,
+      "properties": {
+        "percent": { "type": "number", "minimum": 0, "maximum": 100 },
+        "promoted": { "type": "boolean" }
+      }
+    },
+    "previous_adapter": {
+      "type": ["string", "null"],
+      "pattern": "^sha256:[0-9a-f]{64}$"
+    },
+    "created_at": { "type": "string", "format": "date-time" },
+    "signer": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+    "signature": { "type": "string", "pattern": "^[0-9a-f]{128}$" }
+  },
+  "additionalProperties": false
+}

@@ -1,0 +1,5 @@
+/target
+**/*.key
+key.json
+*.pem
+.DS_Store

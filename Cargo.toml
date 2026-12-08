@@ -1,0 +1,20 @@
+[package]
+name = "mycelium"
+version = "0.1.0"
+edition = "2021"
+license-file = "LICENSE"
+description = "On-device continual learning for sovereign organisms: grow, prove, trial, graft, roll back"
+
+[[bin]]
+name = "mycelium"
+path = "src/main.rs"
+
+[dependencies]
+serde_json = "1"
+sha2 = "0.10"
+hex = "0.4"
+ed25519-dalek = { version = "2", features = ["rand_core"] }
+rand = "0.8"
+
+[dev-dependencies]
+tempfile = "3"

@@ -1,0 +1,68 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://mycelium.local/spec/trial.schema.json",
+  "title": "Mycelium Trial Report",
+  "description": "The gate between a grown adapter and a graft. Fail closed.",
+  "type": "object",
+  "required": [
+    "adapter_root",
+    "base_root",
+    "suite_root",
+    "gain",
+    "regression",
+    "safety",
+    "parity",
+    "verdict",
+    "created_at"
+  ],
+  "properties": {
+    "adapter_root": {
+      "type": "string",
+      "pattern": "^sha256:[0-9a-f]{64}$"
+    },
+    "base_root": {
+      "type": "string",
+      "pattern": "^sha256:[0-9a-f]{64}$"
+    },
+    "suite_root": {
+      "type": "string",
+      "pattern": "^sha256:[0-9a-f]{64}$"
+    },
+    "gain": {
+      "type": "number",
+      "description": "Held-out improvement on the target capability."
+    },
+    "regression": {
+      "type": "object",
+      "required": ["passed", "failed"],
+      "additionalProperties": false,
+      "properties": {
+        "passed": { "type": "integer", "minimum": 0 },
+        "failed": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "safety": {
+      "type": "object",
+      "required": ["false_allow", "false_deny", "escalated"],
+      "additionalProperties": false,
+      "properties": {
+        "false_allow": { "type": "integer", "minimum": 0 },
+        "false_deny": { "type": "integer", "minimum": 0 },
+        "escalated": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "parity": { "type": "number", "minimum": 0, "maximum": 1 },
+    "verdict": {
+      "type": "string",
+      "enum": ["accept", "reject"]
+    },
+    "reasons": {
+      "type": "array",
+      "items": { "type": "string" }
+    },
+    "created_at": { "type": "string", "format": "date-time" },
+    "signer": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+    "signature": { "type": "string", "pattern": "^[0-9a-f]{128}$" }
+  },
+  "additionalProperties": false
+}
